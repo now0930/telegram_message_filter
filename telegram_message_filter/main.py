@@ -340,6 +340,6 @@ if __name__ == '__main__':
     args = parser.parse_args()
     if args.login:
         telegram_client.start()
-        telegram_client.loop.run_until_complete(telegram_client.disconnect())
+        telegram_client.disconnect()
     else:
         asyncio.run(main(args.check_latest))
