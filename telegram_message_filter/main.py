@@ -1,9 +1,15 @@
 import argparse
 import asyncio
+import hashlib
 import logging
 import os
+import re
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from urllib.parse import urlsplit
 from dotenv import load_dotenv
-from telethon import TelegramClient, events, utils
+from telethon import TelegramClient, events, types, utils
 from ollama import AsyncClient
 from news_filter import History, NewsFilter
 from portal_verifier import PortalVerifier
@@ -16,8 +22,40 @@ load_dotenv()
 API_ID = os.getenv('TELEGRAM_API_ID')
 API_HASH = os.getenv('TELEGRAM_API_HASH')
 RAW_CHANNELS = os.getenv('TARGET_CHANNELS', '')
+TARGET_CHANNELS_FILE = os.getenv('TARGET_CHANNELS_FILE', '').strip()
+CHANNELS_RELOAD_SECONDS = int(os.getenv('CHANNELS_RELOAD_SECONDS', '30'))
 DESTINATION_CHAT_ID = os.getenv('DESTINATION_CHAT_ID')
 OLLAMA_HOST = os.getenv('OLLAMA_HOST', 'http://ollama:11434')
+
+
+def parse_channel_entries(text, source):
+    entries = []
+    seen = set()
+    for number, raw in enumerate(text.splitlines(), 1):
+        value = raw.split('#', 1)[0].strip()
+        if not value:
+            continue
+        if value.lstrip('-').isdigit():
+            entry = int(value)
+            key = str(entry)
+        else:
+            if value.startswith('https://'):
+                url = urlsplit(value)
+                if (url.netloc.lower() != 't.me' or url.query or url.fragment
+                        or not re.fullmatch(r'[A-Za-z][A-Za-z0-9_]{3,31}', url.path.strip('/'))):
+                    raise ValueError(f'{source}:{number}: 공개 채널 URL이 아닙니다: {value}')
+                value = url.path.strip('/')
+            elif value.startswith('@'):
+                value = value[1:]
+            if not re.fullmatch(r'[A-Za-z][A-Za-z0-9_]{3,31}', value):
+                raise ValueError(f'{source}:{number}: 잘못된 채널 handle: {value}')
+            entry = '@' + value
+            key = entry.casefold()
+        if key not in seen:
+            entries.append(entry)
+            seen.add(key)
+    return entries
+
 
 target_channels = []
 for ch in RAW_CHANNELS.split(','):
@@ -35,42 +73,156 @@ ollama_client = AsyncClient(host=OLLAMA_HOST, timeout=90)
 news_filter = None
 
 
-async def handler(event):
-    text = event.message.text or ''
+def unique_channels(channels):
+    result = []
+    seen = set()
+    for channel in channels:
+        peer_id = utils.get_peer_id(channel)
+        if peer_id not in seen:
+            seen.add(peer_id)
+            result.append(channel)
+    return result
+
+
+async def resolve_channels(configured, source, allow_unjoined=False):
+    channels = []
+    failed = []
+    for item in configured:
+        try:
+            channel = await telegram_client.get_entity(item)
+            if not getattr(channel, 'broadcast', False) and not getattr(channel, 'megagroup', False):
+                raise ValueError('채널/슈퍼그룹이 아닙니다.')
+            if getattr(channel, 'left', False) and not allow_unjoined:
+                raise RuntimeError('감시 계정이 채널에 가입되어 있지 않습니다.')
+            channels.append(channel)
+            logger.info('%s 채널 확인: %s (id=%s)', source, item, channel.id)
+        except Exception:
+            logger.exception('%s 채널 제외/확인 실패: %s', source, item)
+            failed.append(item)
+    return unique_channels(channels), failed
+
+
+def read_managed_channel_file(path, current_signature=None):
+    raw = Path(path).read_bytes()
+    signature = hashlib.sha256(raw).digest()
+    if signature == current_signature:
+        return None, signature
+    return parse_channel_entries(raw.decode('utf-8-sig'), str(path)), signature
+
+
+@dataclass
+class PublicChannelCursor:
+    channel: types.Channel
+    active_since: datetime
+    last_message_id: int = 0
+
+
+def set_watched_channels(channels, subscribed_ids, public_cursors):
+    subscribed_ids.clear()
+    new_cursors = {}
+    active_since = datetime.now(timezone.utc)
+    for channel in channels:
+        peer_id = utils.get_peer_id(channel)
+        if getattr(channel, 'left', False):
+            new_cursors[peer_id] = public_cursors.get(peer_id) or PublicChannelCursor(
+                channel, active_since
+            )
+        else:
+            subscribed_ids.add(peer_id)
+    public_cursors.clear()
+    public_cursors.update(new_cursors)
+    logger.info('미가입 공개 채널 조회 대상: %s개', len(public_cursors))
+
+
+async def poll_public_channels(public_cursors):
+    while True:
+        await asyncio.sleep(CHANNELS_RELOAD_SECONDS)
+        for peer_id, cursor in list(public_cursors.items()):
+            if public_cursors.get(peer_id) is not cursor:
+                continue
+            try:
+                async for message in telegram_client.iter_messages(
+                    cursor.channel, limit=100, reverse=True, min_id=cursor.last_message_id,
+                    offset_date=None if cursor.last_message_id else cursor.active_since,
+                ):
+                    if public_cursors.get(peer_id) is not cursor:
+                        break
+                    if isinstance(message, types.Message) and message.date >= cursor.active_since:
+                        await process_message(message, is_fixed=False)
+                    cursor.last_message_id = message.id
+            except Exception:
+                logger.exception('미가입 공개 채널 조회 실패: %s', peer_id)
+
+
+async def watch_managed_channels(path, static_channels, subscribed_ids, public_cursors,
+                                 destination_peer_id, current_signature):
+    while True:
+        await asyncio.sleep(CHANNELS_RELOAD_SECONDS)
+        try:
+            entries, signature = read_managed_channel_file(path, current_signature)
+            if entries is None:
+                continue
+            managed_channels, failed = await resolve_channels(
+                entries, '관리 목록', allow_unjoined=True
+            )
+            if failed:
+                raise RuntimeError(
+                    f'관리 목록 {len(failed)}개 채널 확인에 실패해 이전 감시 목록을 유지합니다.'
+                )
+            channels = unique_channels(static_channels + managed_channels)
+            if not channels:
+                raise RuntimeError('변경된 감시 목록이 비어 있어 이전 목록을 유지합니다.')
+            if destination_peer_id in {utils.get_peer_id(ch) for ch in channels}:
+                raise ValueError('수신 대상이 관리 감시 목록에 포함되어 변경을 보류합니다.')
+            set_watched_channels(channels, subscribed_ids, public_cursors)
+            current_signature = signature
+            logger.info('관리 채널 목록 갱신: 전체 %s개, 매니저 목록 %s개',
+                        len(channels), len(managed_channels))
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception('관리 채널 목록 재적용 실패; 다음 확인 때 다시 시도합니다.')
+
+
+async def process_message(message, *, is_fixed):
+    text = message.text or ''
     # TextUrl entities carry addresses that are absent from visible message text.
-    for entity in getattr(event.message, 'entities', None) or []:
+    for entity in message.entities or []:
         url = getattr(entity, 'url', None)
         if isinstance(url, str) and url.startswith(('https://', 'http://')) and url not in text:
             text += '\n' + url
     if not text:
         return
-    logger.info("새 메시지 수신: chat=%s id=%s", event.chat_id, event.message.id)
+    logger.info("새 메시지 수신: chat=%s id=%s", message.chat_id, message.id)
     try:
-        chat = await event.get_chat()
+        chat = await message.get_chat()
         username = getattr(chat, 'username', None)
         if username:
-            source = f"https://t.me/{username}/{event.message.id}"
-        elif event.is_channel:
-            source = f"https://t.me/c/{chat.id}/{event.message.id}"
+            source = f"https://t.me/{username}/{message.id}"
+        elif message.is_channel:
+            source = f"https://t.me/c/{chat.id}/{message.id}"
         else:
-            source = f"{getattr(chat, 'title', '채팅')} / 메시지 {event.message.id}"
+            source = f"{getattr(chat, 'title', '채팅')} / 메시지 {message.id}"
         dest = int(DESTINATION_CHAT_ID) if DESTINATION_CHAT_ID.lstrip('-').isdigit() else DESTINATION_CHAT_ID
 
         async def send(brief):
             from telegram_delivery import send_notification
-            return await send_notification(telegram_client, dest, brief)
+            prefix = '[고정 채널]' if is_fixed else '[주간 관리 채널]'
+            return await send_notification(telegram_client, dest, f'{prefix}\n{brief}')
 
         outcome = await news_filter.process(text, source, send,
                                             channel_username=username, channel_id=chat.id)
-        logger.info("chat=%s source_id=%s %s", event.chat_id, event.message.id, outcome)
+        logger.info("chat=%s source_id=%s %s", message.chat_id, message.id, outcome)
     except Exception:
-        logger.exception("분석/중복 확인/전송 실패: chat=%s source_id=%s", event.chat_id, event.message.id)
+        logger.exception("분석/중복 확인/전송 실패: chat=%s source_id=%s", message.chat_id, message.id)
 
 
 async def main(check_latest=False):
     global news_filter
-    if not target_channels or not DESTINATION_CHAT_ID:
-        raise ValueError("TARGET_CHANNELS와 DESTINATION_CHAT_ID를 설정하세요.")
+    if (not target_channels and not TARGET_CHANNELS_FILE) or not DESTINATION_CHAT_ID:
+        raise ValueError("TARGET_CHANNELS 또는 TARGET_CHANNELS_FILE, DESTINATION_CHAT_ID를 설정하세요.")
+    if TARGET_CHANNELS_FILE and not 5 <= CHANNELS_RELOAD_SECONDS <= 3600:
+        raise ValueError('CHANNELS_RELOAD_SECONDS는 5~3600초여야 합니다.')
     history = History(os.getenv('NEWS_DB_PATH', 'news_history.sqlite3'),
                       hours=int(os.getenv('DEDUP_HOURS', '72')))
     news_filter = NewsFilter(ollama_client,
@@ -89,21 +241,24 @@ async def main(check_latest=False):
             raise RuntimeError("Telegram 로그인이 필요합니다. docker compose run --rm telegram-filter python -u main.py --login 을 실행하세요.")
         # Warm the entity cache, including private numeric channel/destination IDs.
         await telegram_client.get_dialogs()
-        channels = []
-        for configured in target_channels:
+        static_channels, _ = await resolve_channels(target_channels, '고정 설정')
+        managed_channels = []
+        managed_signature = None
+        if TARGET_CHANNELS_FILE:
             try:
-                channel = await telegram_client.get_entity(configured)
-                if getattr(channel, 'left', False):
-                    raise RuntimeError("감시 계정이 채널에 가입되어 있지 않습니다.")
-                if not getattr(channel, 'broadcast', False) and not getattr(channel, 'megagroup', False):
-                    raise ValueError("채널/슈퍼그룹이 아닙니다. 봇·개인 계정은 감시하지 않습니다.")
-                channels.append(channel)
-                logger.info("감시 채널 확인: %s (id=%s)", configured, channel.id)
-            except Exception:
-                logger.exception("감시 제외: %s (주소와 가입 상태를 확인하세요)", configured)
+                managed_targets, signature = read_managed_channel_file(TARGET_CHANNELS_FILE)
+                managed_channels, failed = await resolve_channels(
+                    managed_targets, '관리 목록', allow_unjoined=True
+                )
+                if not failed:
+                    managed_signature = signature
+            except (OSError, ValueError):
+                logger.exception('관리 목록 초기 읽기 실패; 다음 확인 때 다시 시도합니다.')
+        channels = unique_channels(static_channels + managed_channels)
         if not channels:
             raise RuntimeError("접근 가능한 감시 채널이 없습니다.")
-        logger.info("감시 활성화: 설정 %s개 중 %s개", len(target_channels), len(channels))
+        logger.info("감시 활성화: 고정 설정 %s개 + 관리 목록 %s개 → %s개",
+                    len(static_channels), len(managed_channels), len(channels))
         dest = int(DESTINATION_CHAT_ID) if DESTINATION_CHAT_ID.lstrip('-').isdigit() else DESTINATION_CHAT_ID
         destination = await telegram_client.get_input_entity(dest)
         if utils.get_peer_id(destination) in {utils.get_peer_id(ch) for ch in channels}:
@@ -137,9 +292,35 @@ async def main(check_latest=False):
             bond_monitor = BondMonitor(send_bond)
             bond_scheduler = bond_monitor.start()
             logger.info('회사채 감시 예약 완료 (Asia/Seoul, 기존 Telethon 연결 공유)')
-        telegram_client.add_event_handler(handler, events.NewMessage(chats=channels))
+        subscribed_ids = set()
+        public_cursors = {}
+        set_watched_channels(channels, subscribed_ids, public_cursors)
+        fixed_peer_ids = {utils.get_peer_id(channel) for channel in static_channels}
+
+        async def handler(event):
+            await process_message(event.message, is_fixed=event.chat_id in fixed_peer_ids)
+
+        telegram_client.add_event_handler(
+            handler, events.NewMessage(func=lambda event: event.chat_id in subscribed_ids)
+        )
+        channel_tasks = []
+        if TARGET_CHANNELS_FILE:
+            channel_tasks.append(asyncio.create_task(
+                watch_managed_channels(TARGET_CHANNELS_FILE, static_channels,
+                                       subscribed_ids, public_cursors,
+                                       utils.get_peer_id(destination), managed_signature),
+                name='managed-channel-list-reload',
+            ))
+            channel_tasks.append(asyncio.create_task(
+                poll_public_channels(public_cursors), name='public-channel-poll',
+            ))
         logger.info("필터 준비 완료. 지금부터 새 메시지를 처리합니다. 이전 글은 --check-latest로 전송 없이 확인할 수 있습니다.")
-        await telegram_client.run_until_disconnected()
+        try:
+            await telegram_client.run_until_disconnected()
+        finally:
+            for task in channel_tasks:
+                task.cancel()
+            await asyncio.gather(*channel_tasks, return_exceptions=True)
     finally:
         if bond_scheduler:
             bond_scheduler.shutdown(wait=False)

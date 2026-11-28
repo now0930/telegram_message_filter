@@ -4,9 +4,13 @@ services:
     container_name: telegram_filter_bot
     volumes:
       - ./:/app
+      - /var/tmp/telegram_message_filter_channels:/run/channel_manager:ro
     working_dir: /app
     env_file:
       - .env
+    environment:
+      TARGET_CHANNELS_FILE: /run/channel_manager/channels.txt
+      CHANNELS_RELOAD_SECONDS: "30"
     command: sh -c "pip install --no-cache-dir -r requirements.txt && python -u main.py"
     networks:
       - ollama_network

@@ -1,6 +1,6 @@
 # AI Telegram 메시지 필터
 
-가입한 Telegram 채널의 새 글을 Ollama로 분류하고, 읽을 가치가 있다고 판정된 글을 지정한 채팅으로 전송하는 Python 서비스입니다. Telegram 봇 토큰 대신 사용자 계정의 API ID와 API Hash로 로그인합니다.
+감시 중인 Telegram 채널의 새 글을 Ollama로 분류하고, 읽을 가치가 있다고 판정된 글을 지정한 채팅으로 전송하는 Python 서비스입니다. Telegram 봇 토큰 대신 사용자 계정의 API ID와 API Hash로 로그인합니다.
 
 ## 현재 지원 범위
 
@@ -17,7 +17,16 @@
 - 판단을 바꾸는 새로운 수치, 공식 확인, 계약 확정 등 중요한 후속 사실은 재전달
 - SQLite 기록으로 컨테이너 재시작 후에도 중복 제거 유지
 - 인증·채널 접근·선별 점수·중복 제외·전송 완료·오류 로그
-- 접근 불가능하거나 미가입인 채널은 제외하고 나머지 채널 감시 계속
+- 고정 채널의 새 글 수신과 미가입 공개 관리 채널의 주기적 조회
+
+### 245k 주간 채널 연동
+
+`tg_channel_sync`는 매주 일요일 오전 9시(한국 시간)에 공개 채널 목록을 내보냅니다. 필터는 고정 채널과 합쳐 감시하며, 목록이 바뀌면 재시작 없이 반영합니다. 공통 채널에는 `[고정 채널]`, 주간 목록 전용 채널에는 `[주간 관리 채널]`을 표시합니다.
+
+- [마운트 경로와 30초 확인 주기](telegram_message_filter/docker-compose.yml)
+- [목록 해석, 중복 제거, 갱신, 알림 글머리](telegram_message_filter/main.py)
+- [공유 목록의 다섯 주제와 세부 분류](telegram_message_filter/news_filter.py)
+- [갱신 테스트](tests/test_startup.py) · [알림 글머리 테스트](tests/test_handler.py) · [공통 주제 테스트](tests/test_news_filter.py)
 
 ### 선별 기준
 
@@ -85,7 +94,7 @@ cp .env.example .env
 | 당근 웹훅 | `DEALS_WEBHOOK_TOKEN`, `DEALS_CONFIG_PATH`, `DEALS_DB_PATH`, `DEALS_PORT` | MacroDroid → 웹훅 → `deal_watchlist.json` 가격·지역 판정 → Telegram 전송 순서입니다. 처리 기록은 `deal_notifications.sqlite3`에 저장합니다. 토큰이 비어 있으면 비활성화됩니다. |
 | 채권 모니터 | `BOND_MONITOR_ENABLED`, `KIS_APP_KEY`, `KIS_APP_SECRET`, `BOND_WATCHLIST_PATH`, `BOND_DB_PATH`, `BOND_HOUR`, `BOND_MINUTE`, `BOND_INTERVAL_MINUTES` | KIS → 가격·수익률 판정 → Telegram 전송 순서입니다. 목록은 `bond_watchlist.json`, 기록은 `bond_history.sqlite3`에 저장합니다. `BOND_MONITOR_ENABLED=false`이면 이 기능만 꺼집니다. |
 
-감시 계정은 대상 채널에 가입되어 있어야 하며 목적지에 글을 쓸 권한이 있어야 합니다. 개인·봇 계정은 감시 채널로 지원하지 않습니다. 목적지는 감시 채널과 달라야 합니다. `.env`와 `*.session*`은 인증 정보이므로 Git에 올리지 않습니다.
+감시 계정은 고정 채널에 가입되어 있어야 하며 목적지에 글을 쓸 권한이 있어야 합니다. 개인·봇 계정은 감시 채널로 지원하지 않습니다. 목적지는 감시 채널과 달라야 합니다. `.env`와 `*.session*`은 인증 정보이므로 Git에 올리지 않습니다.
 
 ## 최초 로그인과 실행
 

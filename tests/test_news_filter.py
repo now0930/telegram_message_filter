@@ -21,6 +21,14 @@ def analysis(**changes):
 
 
 class SelectionTests(unittest.TestCase):
+    def test_shared_channel_topics_use_the_same_selection_rules(self):
+        for topic in ('부동산', '재테크', 'AI', '전력·에너지', '미·중 정치·지정학'):
+            with self.subTest(topic=topic):
+                candidate = validate_analysis(json.dumps(analysis(topic=topic)))
+                self.assertTrue(qualifies(candidate))
+                self.assertFalse(qualifies(candidate | {'promotional': True}))
+                self.assertFalse(qualifies(candidate | {'evidence': 2}))
+
     def test_thresholds(self):
         self.assertTrue(qualifies(analysis()))
         for changes in ({'topic': '기타'}, {'promotional': True}, {'importance': 3},
