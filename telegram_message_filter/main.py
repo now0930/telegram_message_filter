@@ -10,7 +10,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 from dotenv import load_dotenv
 from telethon import TelegramClient, events, types, utils
-from ollama import AsyncClient
+from llm_client import create_llm_client, get_llm_model
 from news_filter import History, NewsFilter
 from portal_verifier import PortalVerifier
 
@@ -25,7 +25,6 @@ RAW_CHANNELS = os.getenv('TARGET_CHANNELS', '')
 TARGET_CHANNELS_FILE = os.getenv('TARGET_CHANNELS_FILE', '').strip()
 CHANNELS_RELOAD_SECONDS = int(os.getenv('CHANNELS_RELOAD_SECONDS', '30'))
 DESTINATION_CHAT_ID = os.getenv('DESTINATION_CHAT_ID')
-OLLAMA_HOST = os.getenv('OLLAMA_HOST', 'http://ollama:11434')
 
 
 def parse_channel_entries(text, source):
@@ -68,7 +67,6 @@ for ch in RAW_CHANNELS.split(','):
         target_channels.append(ch)
 
 telegram_client = TelegramClient('telegram_session', API_ID, API_HASH)
-ollama_client = AsyncClient(host=OLLAMA_HOST, timeout=90)
 
 news_filter = None
 
@@ -225,8 +223,11 @@ async def main(check_latest=False):
         raise ValueError('CHANNELS_RELOAD_SECONDS는 5~3600초여야 합니다.')
     history = History(os.getenv('NEWS_DB_PATH', 'news_history.sqlite3'),
                       hours=int(os.getenv('DEDUP_HOURS', '72')))
-    news_filter = NewsFilter(ollama_client,
-                            os.getenv('OLLAMA_MODEL', 'hf.co/sky7350/Mica-v0.1-4B:Q5_K_M'),
+    llm_client = create_llm_client()
+    llm_model = get_llm_model()
+    logger.info("LLM 모델 설정: %s", llm_model)
+    news_filter = NewsFilter(llm_client,
+                            llm_model,
                             history, int(os.getenv('MIN_IMPORTANCE', '3')),
                             portal_verifier=PortalVerifier(
                                 max_age_days=int(os.getenv('PORTAL_MAX_AGE_DAYS', '7'))))
@@ -267,9 +268,12 @@ async def main(check_latest=False):
             for channel in channels:
                 messages = await telegram_client.get_messages(channel, limit=1)
                 for message in messages:
-                    result = await news_filter.analyze(message.raw_text) if message.raw_text else None
-                    logger.info("진단: channel=%s message=%s date=%s 판정=%s (전송 안 함)",
-                                channel.id, message.id, message.date, result)
+                    try:
+                        result = await news_filter.analyze(message.raw_text) if message.raw_text else None
+                        logger.info("진단: channel=%s message=%s date=%s 판정=%s (전송 안 함)",
+                                    channel.id, message.id, message.date, result)
+                    except Exception:
+                        logger.exception("진단 실패: channel=%s message=%s", channel.id, message.id)
             return
         if os.getenv('DEALS_WEBHOOK_TOKEN'):
             from deal_bridge import DealBridge
@@ -281,7 +285,8 @@ async def main(check_latest=False):
             deal_bridge = DealBridge(os.getenv('DEALS_CONFIG_PATH', 'deal_watchlist.json'),
                                      os.getenv('DEALS_DB_PATH', 'deal_notifications.sqlite3'),
                                      os.environ['DEALS_WEBHOOK_TOKEN'], send_deal)
-            await deal_bridge.start(port=int(os.getenv('DEALS_PORT', '8090')))
+            await deal_bridge.start(host=os.getenv('DEALS_HOST', '0.0.0.0'),
+                                    port=int(os.getenv('DEALS_PORT', '8090')))
         if os.getenv('BOND_MONITOR_ENABLED', 'false').lower() == 'true':
             from bond_monitor import BondMonitor
 
@@ -326,9 +331,11 @@ async def main(check_latest=False):
             bond_scheduler.shutdown(wait=False)
         if bond_monitor:
             async with bond_monitor.lock:
-                bond_monitor.db.close()
+                await bond_monitor.close()
         if deal_bridge:
             await deal_bridge.close()
+        if hasattr(llm_client, 'close'):
+            await llm_client.close()
         await telegram_client.disconnect()
         history.close()
 

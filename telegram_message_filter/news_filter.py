@@ -1,5 +1,6 @@
 """Editorial selection and persistent cross-channel deduplication."""
 import asyncio
+from contextlib import nullcontext
 import hashlib
 import json
 import logging
@@ -285,39 +286,61 @@ class NewsFilter:
                     analysis_text += (
                         f"\n\n[링크 기사 자료: {article['url']}]\n"
                         f"{article['title']}\n{article['body']}")
-            result = await self.analyze(analysis_text)
-            scores = f"중요도={result['importance']} 깊이={result['depth']} 근거={result['evidence']}"
-            strict_channel = (
-                (channel_username or '').lstrip('@').casefold() == 'darthacking'
-                or channel_id in (1066938528, -1001066938528)
-            )
-            if strict_channel and (
-                result['importance'] < max(4, self.minimum_importance)
-                or result['depth'] < 3 or result['evidence'] < 4
-            ):
-                return f"채널 엄격 기준 제외 (@darthacking, {scores}): {result['reason']}"
-            if not qualifies(result, self.minimum_importance):
-                return f"선별 제외 ({scores}): {result['reason']}"
-            verification = None
-            if self.portal_verifier and self.portal_verifier.requires(channel_username, channel_id):
-                verification, reason = await asyncio.wait_for(
-                    self.portal_verifier.verify(analysis_text, result, self._ask), timeout=150)
-                if not verification:
-                    return f"포털 대조 제외: {reason}"
-                logger.info("포털 기사 대조 통과: %s", verification['url'])
-            update = False
-            # Compare all retained briefs in bounded batches, without dropping older candidates.
-            for start in range(0, len(recent), 15):
-                batch = recent[start:start + 15]
-                previous = [{'id': row['id'], 'news': json.loads(row['analysis'])} for row in batch]
-                match = validate_duplicate_match(
-                    json.loads(await self._ask(DUPLICATE_PROMPT,
-                                                {'new': result, 'previous': previous}, DUPLICATE_SCHEMA)),
-                    batch)
-                if match['duplicate_id']:
-                    if not match['material_update']:
-                        return f"같은 사건 중복 제외: {match['reason']}"
-                    update = True
+            session_ctx = self.ai.session() if hasattr(self.ai, 'session') else nullcontext()
+            async with session_ctx:
+                result = await self.analyze(analysis_text)
+                scores = f"중요도={result['importance']} 깊이={result['depth']} 근거={result['evidence']}"
+                strict_channel = (
+                    (channel_username or '').lstrip('@').casefold() == 'darthacking'
+                    or channel_id in (1066938528, -1001066938528)
+                )
+                if strict_channel and (
+                    result['importance'] < max(4, self.minimum_importance)
+                    or result['depth'] < 3 or result['evidence'] < 4
+                ):
+                    return f"채널 엄격 기준 제외 (@darthacking, {scores}): {result['reason']}"
+                if not qualifies(result, self.minimum_importance):
+                    return f"선별 제외 ({scores}): {result['reason']}"
+                verification = None
+                if self.portal_verifier and self.portal_verifier.requires(channel_username, channel_id):
+                    verify_timeout = int(os.getenv('PORTAL_VERIFY_TIMEOUT', '300'))
+                    verification, reason = await asyncio.wait_for(
+                        self.portal_verifier.verify(analysis_text, result, self._ask), timeout=verify_timeout)
+                    if not verification:
+                        return f"포털 대조 제외: {reason}"
+                    logger.info("포털 기사 대조 통과: %s", verification['url'])
+                update = False
+                same_topic_only = os.getenv('DEDUP_SAME_TOPIC_ONLY', 'true').strip().lower() == 'true'
+                batch_size = max(1, int(os.getenv('DEDUP_BATCH_SIZE', '15')))
+                candidates = []
+                for row in recent:
+                    parsed = json.loads(row['analysis'])
+                    if same_topic_only and parsed.get('topic') != result['topic']:
+                        continue
+                    candidates.append((row, {
+                        'topic': parsed.get('topic', ''),
+                        'title': parsed.get('title', ''),
+                        'facts': parsed.get('facts', []),
+                    }))
+                compact_new = {
+                    'topic': result['topic'],
+                    'title': result['title'],
+                    'facts': result['facts'],
+                }
+                # Compare retained briefs in compact batches within the same on-demand LLM session.
+                for start in range(0, len(candidates), batch_size):
+                    chunk = candidates[start:start + batch_size]
+                    batch_rows = [row for row, _ in chunk]
+                    previous = [{'id': row['id'], 'news': summary} for row, summary in chunk]
+                    match = validate_duplicate_match(
+                        json.loads(await self._ask(DUPLICATE_PROMPT,
+                                                    {'new': compact_new, 'previous': previous}, DUPLICATE_SCHEMA)),
+                        batch_rows)
+                    if match['duplicate_id']:
+                        if not match['material_update']:
+                            return f"같은 사건 중복 제외: {match['reason']}"
+                        update = True
+                        break
             brief = render_brief(result, source, update, verification)
             if linked:
                 brief += '\n\n참고 기사:\n' + '\n'.join(article['url'] for article in linked)

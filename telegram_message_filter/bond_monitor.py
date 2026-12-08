@@ -16,12 +16,12 @@ import requests
 from bs4 import BeautifulSoup
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from dotenv import load_dotenv
-from ollama import AsyncClient
+from llm_client import DEFAULT_OLLAMA_MODEL, create_llm_client, get_llm_model
 
 LOG = logging.getLogger(__name__)
 KST = ZoneInfo('Asia/Seoul')
 LABELS = ('부도위험', '펀더멘털악화', '수급이슈', '외부매크로')
-MODEL = 'hf.co/sky7350/Mica-v0.1-4B:Q5_K_M'
+MODEL = DEFAULT_OLLAMA_MODEL
 BASE = 'https://openapi.koreainvestment.com:9443'
 DEFAULT_WATCHLIST = 'bond_watchlist.json'
 DEFAULT_HISTORY_DB = 'bond_history.sqlite3'
@@ -182,10 +182,10 @@ def parse_news(html, issuer):
     return sorted(news, key=lambda x: x['published'], reverse=True)[:5]
 
 
-async def classify(client, situation, news):
+async def classify(client, situation, news, model=None):
     if not news:
         return None
-    response = await client.chat(model=os.getenv('OLLAMA_MODEL', MODEL), think=False,
+    response = await client.chat(model=model or get_llm_model(), think=False,
         format={'type': 'object', 'properties': {'label': {'type': 'string', 'enum': list(LABELS)}},
                 'required': ['label'], 'additionalProperties': False},
         messages=[{'role': 'system', 'content':
@@ -207,11 +207,17 @@ class BondMonitor:
     def __init__(self, send, mock=False, dry_run=False):
         self.send, self.mock, self.dry_run = send, mock, dry_run
         self.kis = None if mock else KIS()
-        self.ai = AsyncClient(host=os.getenv('OLLAMA_HOST', 'http://ollama:11434'), timeout=90)
+        self.ai = create_llm_client()
+        self.model = get_llm_model()
         db_path = ':memory:' if dry_run else os.getenv('BOND_DB_PATH', DEFAULT_HISTORY_DB)
         self.db = sqlite3.connect(db_path)
         initialize_database(self.db)
         self.lock = asyncio.Lock()
+
+    async def close(self):
+        if hasattr(self.ai, 'close'):
+            await self.ai.close()
+        self.db.close()
 
     async def run_once(self):
         async with self.lock:
@@ -300,9 +306,9 @@ class BondMonitor:
             LOG.exception('네이버 뉴스 조회 실패')
             news = []
         try:
-            label = await classify(self.ai, {**bond, **data}, news)
+            label = await classify(self.ai, {**bond, **data}, news, model=self.model)
         except Exception:
-            LOG.exception('Ollama 분류 실패')
+            LOG.exception('LLM 분류 실패')
             label = None
         bp_text = '전일 수익률 관측치 없음' if bp is None else f'수익률 {bp:+.1f}bp'
         message = ('[MOCK 테스트]\n' if self.mock else '') + (
@@ -347,7 +353,7 @@ async def cli(args):
         try:
             await monitor.run_once()
         finally:
-            monitor.db.close()
+            await monitor.close()
         return
     if args.mock:
         raise ValueError('Mock는 --dry-run으로만 실행하세요.')
@@ -376,7 +382,7 @@ async def cli(args):
             scheduler.shutdown(wait=False)
         if monitor:
             async with monitor.lock:
-                monitor.db.close()
+                await monitor.close()
         await client.disconnect()
 
 

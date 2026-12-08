@@ -46,7 +46,8 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
         namespace = load_channel_functions(
             os=SimpleNamespace(getenv=lambda name, default=None: default),
             History=MagicMock(return_value=history), NewsFilter=MagicMock(),
-            PortalVerifier=MagicMock(), ollama_client=None, telegram_client=client,
+            PortalVerifier=MagicMock(), create_llm_client=MagicMock(return_value=None),
+            get_llm_model=MagicMock(return_value='test-model'), telegram_client=client,
             target_channels=['@a', '@b'], TARGET_CHANNELS_FILE='', DESTINATION_CHAT_ID='-99',
             events=events,
         )

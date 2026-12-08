@@ -5,6 +5,7 @@ services:
     volumes:
       - ./:/app
       - /var/tmp/telegram_message_filter_channels:/run/channel_manager:ro
+      - /var/tmp/strata_ondemand:/run/strata_ondemand
     working_dir: /app
     env_file:
       - .env
