@@ -1,6 +1,6 @@
 # AI Telegram 메시지 필터
 
-감시 중인 Telegram 채널의 새 글을 Ollama로 분류하고, 읽을 가치가 있다고 판정된 글을 지정한 채팅으로 전송하는 Python 서비스입니다. Telegram 봇 토큰 대신 사용자 계정의 API ID와 API Hash로 로그인합니다.
+감시 중인 Telegram 채널의 새 글을 로컬 LLM(Strata 온디맨드 OpenAI 호환 API 또는 Ollama)으로 분류하고, 읽을 가치가 있다고 판정된 글을 지정한 채팅으로 전송하는 Python 서비스입니다. Telegram 봇 토큰 대신 사용자 계정의 API ID와 API Hash로 로그인합니다.
 
 ## 현재 지원 범위
 
@@ -52,7 +52,7 @@ AI가 중요도·깊이·근거를 각각 0~5점으로 평가하고, 실제 전�
 
 ### 중복 제거
 
-동일 본문은 공백·유니코드 표기를 정규화한 해시로 비교합니다. 표현이나 채널이 다른 보도는 전달된 요약의 핵심 사실과 AI로 비교합니다. 주제가 같아도 실적기간·정책 발표·사건이 다르면 별도 뉴스로 취급합니다. 최근 기록은 15개씩 나누어 전체 비교하므로 전달량이 늘면 처리 지연과 AI 호출량도 늘어납니다.
+동일 본문은 공백·유니코드 표기를 정규화한 해시로 비교합니다. 표현이나 채널이 다른 보도는 전달된 요약의 핵심 필드(`topic`, `title`, `facts`)와 AI로 비교합니다. 주제가 같아도 실적기간·정책 발표·사건이 다르면 별도 뉴스로 취급합니다. 기본으로 동일 `topic` 기록만 `DEDUP_BATCH_SIZE` 단위로 비교해 호출 횟수를 줄이며(`DEDUP_SAME_TOPIC_ONLY=false`로 전체 비교 가능), 메시지 1건 처리 동안 온디맨드 LLM 세션을 재사용합니다.
 
 전송 성공 후에만 기록하며, 동시 수신도 순서대로 처리해 중복 발송을 줄입니다. Telegram 전송 직후 DB 저장 전에 프로세스가 종료되는 경우까지 완전한 1회 발송을 보장하지는 않습니다. 원문 채널의 메시지를 삭제하는 기능은 아닙니다.
 
@@ -73,7 +73,15 @@ AI가 중요도·깊이·근거를 각각 0~5점으로 평가하고, 실제 전�
 
 ## 준비
 
-Docker Compose와 Ollama가 필요합니다. Ollama에는 `hf.co/sky7350/Mica-v0.1-4B:Q5_K_M` 모델을 준비하세요. 기본 Compose는 외부 Docker 네트워크 `ollama_network`를 사용합니다. 이 네트워크가 있어야 하며, 필터 컨테이너에서 `OLLAMA_HOST`에 접근할 수 있어야 합니다.
+Docker Compose와 로컬 LLM 백엔드(Strata 온디맨드 또는 Ollama)가 필요합니다. 기본 Compose는 외부 Docker 네트워크 `ollama_network`를 사용하며, Strata 온디맨드 사용 시 호스트 공유 경로 `/var/tmp/strata_ondemand:/run/strata_ondemand`를 마운트합니다.
+
+### Strata 온디맨드 연동 (RTX 3060 12GB)
+
+Ollama 모델(`Mica-v0.1-4B`)과 Strata Qwen4(`~11.5GB`)의 VRAM 충돌을 막기 위해 필요할 때만 Strata를 기동하고 즉시 종료합니다.
+
+- 호스트 브리지: `scripts/strata_ondemand_bridge.py`가 `/var/tmp/strata_ondemand/bridge.sock`(UDS)으로 요청을 받아 `scripts/strata_ondemand_job.py`를 실행합니다. (`scripts/ensure_strata_bridge.sh`로 `crontab` 상시 유지)
+- 실행 흐름: `fcntl.flock` 직렬화 → Ollama 모델 `keep_alive: 0` 언로드 → `strata serve --port 18080 --offline` 기동 → 메시지 1건 세션 추론(`분석 + 포털대조 + 중복비교`) → 종료 즉시 프로세스 그룹(`SIGTERM -> SIGKILL`) 정리 및 VRAM 반환 (유휴 60초 자동 종료 안전장치 포함)
+- `LLM_BACKEND=ollama`로 바꾸면 기존 Ollama(`OLLAMA_HOST`, `OLLAMA_MODEL`) 방식으로 전환할 수 있습니다.
 
 ```sh
 git clone https://github.com/OWNER/REPOSITORY.git
@@ -90,7 +98,7 @@ cp .env.example .env
 | 묶음 | 변수 | 기능과 저장 위치 |
 | --- | --- | --- |
 | Telegram 연결 | `TELEGRAM_API_ID`, `TELEGRAM_API_HASH`, `TARGET_CHANNELS`, `DESTINATION_CHAT_ID` | 채널을 읽고 세 기능의 통과 알림을 목적지로 전송합니다. 세션은 `telegram_session.session`에 저장하며 Git에 올리지 않습니다. |
-| 뉴스 필터 | `OLLAMA_HOST`, `OLLAMA_MODEL`, `MIN_IMPORTANCE`, `DEDUP_HOURS`, `PORTAL_MAX_AGE_DAYS`, `NEWS_DB_PATH` | Ollama가 중요도·근거·깊이를 평가하고 중복을 제거합니다. `@best_article`은 포털 대조를 추가하며 기록은 `news_history.sqlite3`에 저장합니다. |
+| 뉴스 필터 | `LLM_BACKEND`, `LLM_UNIX_SOCKET`, `LLM_BASE_URL`, `LLM_MODEL`, `LLM_TIMEOUT`, `OLLAMA_HOST`, `OLLAMA_MODEL`, `MIN_IMPORTANCE`, `DEDUP_HOURS`, `DEDUP_SAME_TOPIC_ONLY`, `DEDUP_BATCH_SIZE`, `PORTAL_MAX_AGE_DAYS`, `NEWS_DB_PATH` | Strata 온디맨드(UDS/OpenAI 호환) 또는 Ollama가 중요도·근거·깊이를 평가하고 중복을 제거합니다. `@best_article`은 포털 대조를 추가하며 기록은 `news_history.sqlite3`에 저장합니다. |
 | 당근 웹훅 | `DEALS_WEBHOOK_TOKEN`, `DEALS_CONFIG_PATH`, `DEALS_DB_PATH`, `DEALS_PORT` | MacroDroid → 웹훅 → `deal_watchlist.json` 가격·지역 판정 → Telegram 전송 순서입니다. 처리 기록은 `deal_notifications.sqlite3`에 저장합니다. 토큰이 비어 있으면 비활성화됩니다. |
 | 채권 모니터 | `BOND_MONITOR_ENABLED`, `KIS_APP_KEY`, `KIS_APP_SECRET`, `BOND_WATCHLIST_PATH`, `BOND_DB_PATH`, `BOND_HOUR`, `BOND_MINUTE`, `BOND_INTERVAL_MINUTES` | KIS → 가격·수익률 판정 → Telegram 전송 순서입니다. 목록은 `bond_watchlist.json`, 기록은 `bond_history.sqlite3`에 저장합니다. `BOND_MONITOR_ENABLED=false`이면 이 기능만 꺼집니다. |
 
@@ -153,7 +161,7 @@ python3 -m py_compile telegram_message_filter/*.py
 ```sh
 docker compose stop telegram-filter
 # 새 저장소 경로를 실제 경로로 바꾸세요.
-cp /path/to/repository/telegram_message_filter/{main.py,news_filter.py,portal_verifier.py,deal_filter.py,deal_bridge.py,requirements.txt,docker-compose.yml,docker-compose.deals.yml} .
+cp /path/to/repository/telegram_message_filter/{main.py,llm_client.py,news_filter.py,portal_verifier.py,bond_monitor.py,deal_filter.py,deal_bridge.py,requirements.txt,docker-compose.yml,docker-compose.deals.yml} .
 # 사용자 품목 설정을 덮어쓰지 않도록 최초 설치에만 복사
 if [ ! -f deal_watchlist.json ]; then
   cp /path/to/repository/telegram_message_filter/deal_watchlist.json .
