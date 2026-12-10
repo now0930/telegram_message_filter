@@ -81,7 +81,7 @@ Ollama 모델(`Mica-v0.1-4B`)과 Strata Qwen4(`~11.5GB`)의 VRAM 충돌을 막�
 
 - 호스트 브리지: `scripts/strata_ondemand_bridge.py`가 `/var/tmp/strata_ondemand/bridge.sock`(UDS)으로 요청을 받아 `scripts/strata_ondemand_job.py`를 실행합니다. (`scripts/ensure_strata_bridge.sh`로 `crontab` 상시 유지)
 - 실행 흐름: `fcntl.flock` 직렬화 → Ollama 모델 `keep_alive: 0` 언로드 → `strata serve --port 18080 --offline` 기동 → 메시지 1건 세션 추론(`분석 + 포털대조 + 중복비교`) → 종료 즉시 프로세스 그룹(`SIGTERM -> SIGKILL`) 정리 및 VRAM 반환 (유휴 60초 자동 종료 안전장치 포함)
-- `LLM_BACKEND=ollama`로 바꾸면 기존 Ollama(`OLLAMA_HOST`, `OLLAMA_MODEL`) 방식으로 전환할 수 있습니다.
+- 기본 설정은 Ollama 경량 모델(`LLM_BACKEND=ollama`, `hf.co/sky7350/Mica-v0.1-4B:Q5_K_M`)이며, `.env`에서 `LLM_BACKEND=openai` 및 `LLM_UNIX_SOCKET`/`LLM_BASE_URL`/`LLM_MODEL` 주석을 해제하면 Strata 온디맨드 방식으로 전환할 수 있습니다.
 
 ```sh
 git clone https://github.com/OWNER/REPOSITORY.git
