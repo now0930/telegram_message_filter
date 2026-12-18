@@ -209,7 +209,8 @@ async def process_message(message, *, is_fixed):
             return await send_notification(telegram_client, dest, f'{prefix}\n{brief}')
 
         outcome = await news_filter.process(text, source, send,
-                                            channel_username=username, channel_id=chat.id)
+                                            channel_username=username, channel_id=chat.id,
+                                            is_fixed=is_fixed)
         logger.info("chat=%s source_id=%s %s", message.chat_id, message.id, outcome)
     except Exception:
         logger.exception("분석/중복 확인/전송 실패: chat=%s source_id=%s", message.chat_id, message.id)
@@ -226,11 +227,46 @@ async def main(check_latest=False):
     llm_client = create_llm_client()
     llm_model = get_llm_model()
     logger.info("LLM 모델 설정: %s", llm_model)
-    news_filter = NewsFilter(llm_client,
-                            llm_model,
-                            history, int(os.getenv('MIN_IMPORTANCE', '3')),
-                            portal_verifier=PortalVerifier(
-                                max_age_days=int(os.getenv('PORTAL_MAX_AGE_DAYS', '7'))))
+    min_importance = int(os.getenv('MIN_IMPORTANCE', '4'))
+    min_depth = int(os.getenv('MIN_DEPTH', '3'))
+    min_evidence = int(os.getenv('MIN_EVIDENCE', '4'))
+    strict_content = os.getenv('STRICT_CONTENT_FILTER', 'true').strip().lower() == 'true'
+    managed_min_raw = os.getenv('MANAGED_MIN_IMPORTANCE', '').strip()
+    managed_min_importance = int(managed_min_raw) if managed_min_raw else min_importance
+    max_daily_messages = int(os.getenv('MAX_DAILY_MESSAGES', '25'))
+    daily_urgent_reserve = int(os.getenv('DAILY_URGENT_RESERVE', '5'))
+    max_per_channel_daily = int(os.getenv('MAX_PER_CHANNEL_DAILY', '4'))
+    max_per_topic_daily = int(os.getenv('MAX_PER_TOPIC_DAILY', '5'))
+    min_article_chars = int(os.getenv('MIN_ARTICLE_CHARS', '20'))
+    material_update_cooldown_hours = int(os.getenv('MATERIAL_UPDATE_COOLDOWN_HOURS', '6'))
+    strict_channels = os.getenv('STRICT_CHANNELS', '')
+    news_filter = NewsFilter(
+        llm_client,
+        llm_model,
+        history,
+        min_importance,
+        portal_verifier=PortalVerifier(
+            max_age_days=int(os.getenv('PORTAL_MAX_AGE_DAYS', '7'))),
+        min_depth=min_depth,
+        min_evidence=min_evidence,
+        strict_content=strict_content,
+        managed_min_importance=managed_min_importance,
+        max_daily_messages=max_daily_messages,
+        daily_urgent_reserve=daily_urgent_reserve,
+        max_per_channel_daily=max_per_channel_daily,
+        max_per_topic_daily=max_per_topic_daily,
+        min_article_chars=min_article_chars,
+        material_update_cooldown_hours=material_update_cooldown_hours,
+        strict_channels=strict_channels,
+    )
+    logger.info(
+        "필터 기준: 중요도>=%s(관리>=%s) 깊이>=%s 근거>=%s 유형필터=%s | "
+        "24h한도 전체=%s(긴급예비=%s) 채널=%s 분야=%s | 중복=%sh 배치=%s 교차분야=%s",
+        min_importance, managed_min_importance, min_depth, min_evidence, strict_content,
+        max_daily_messages, news_filter.daily_urgent_reserve, max_per_channel_daily,
+        max_per_topic_daily, history.hours, os.getenv('DEDUP_BATCH_SIZE', '12'),
+        os.getenv('DEDUP_SAME_TOPIC_ONLY', 'false').strip().lower() != 'true',
+    )
     deal_bridge = None
     bond_monitor = None
     bond_scheduler = None
